@@ -1,0 +1,81 @@
+---
+- hosts: video_streamer
+  become: true
+  vars:
+    proxy_ip: "{{ hostvars['web-frontend']['ansible_host_private'] }}"
+    proxy_url: "http://{{ proxy_ip }}:3128"
+
+  tasks:
+    - name: Configurer les variables d'environnement proxy (HTTP et HTTPS)
+      blockinfile:
+        path: /etc/environment
+        block: |
+          HTTP_PROXY="{{ proxy_url }}"
+          HTTPS_PROXY="{{ proxy_url }}"
+          http_proxy="{{ proxy_url }}"
+          https_proxy="{{ proxy_url }}"
+
+    - name: Configurer le proxy pour APT
+      copy:
+        dest: /etc/apt/apt.conf.d/99proxy.conf
+        content: |
+          Acquire::http::Proxy "{{ proxy_url }}/";
+          Acquire::https::Proxy "{{ proxy_url }}/";
+
+    - name: Mettre à jour cache apt
+      apt:
+        update_cache: yes
+
+    - name: Installer ffmpeg et unzip
+      apt:
+        name:
+          - ffmpeg
+          - unzip
+        state: present
+
+    - name: Créer le dossier vidéos
+      file:
+        path: /videos
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+    
+    - name: Télécharger la vidéo Big Buck Bunny (zip)
+      get_url:
+        url: "https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4.zip"
+        dest: "/videos/bbb_sunflower_1080p_30fps_normal.mp4.zip"
+        mode: '0644'
+      register: download_result
+    
+    - name: Décompresser la vidéo
+      unarchive:
+        src: "/videos/bbb_sunflower_1080p_30fps_normal.mp4.zip"
+        dest: /videos/
+        remote_src: yes
+      when: download_result.changed
+
+      
+    - name: Lancer le streaming en boucle vers le Web Frontend
+      shell: |
+        nohup ffmpeg -stream_loop -1 -re -i /videos/bbb_sunflower_1080p_30fps_normal.mp4 \
+        -c:v libx264 -profile:v baseline -g 60 -keyint_min 60 -sc_threshold 0 \
+        -c:a aac -ar 48000 -b:a 128k -ac 2 \
+        -f flv rtmp://{{ proxy_ip }}:1935/live/stream \
+        > /tmp/ffmpeg.log 2>&1 &
+      args:
+        creates: /tmp/streaming_started
+
+    - name: Créer un fichier témoin pour éviter de relancer ffmpeg
+      file:
+        path: /tmp/streaming_started
+        state: touch
+
+    - name: Vérifier que ffmpeg tourne
+      shell: pgrep -f ffmpeg
+      register: ffmpeg_check
+      ignore_errors: yes
+
+    - name: Afficher le statut de ffmpeg
+      debug:
+        msg: "ffmpeg est {{ \"en cours d'exécution\" if ffmpeg_check.rc == 0 else 'arrêté' }}"

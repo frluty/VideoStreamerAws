@@ -1,0 +1,65 @@
+---
+- hosts: web_frontend
+  become: true
+
+  tasks:
+    - name: Installer nginx, libnginx-mod-rtmp, ffmpeg et squid
+      apt:
+        name:
+          - nginx
+          - libnginx-mod-rtmp
+          - ffmpeg
+          - squid
+        state: present
+        update_cache: yes
+
+    - name: Déployer la conf squid
+      copy:
+        src: files/squid.conf
+        dest: /etc/squid/squid.conf
+        owner: root
+        group: root
+        mode: '0644'
+      notify: restart squid
+
+    - name: Assurer que squid est démarré et activé au démarrage
+      service:
+        name: squid
+        state: started
+        enabled: true
+
+    - name: Créer les dossiers HLS/DASH
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0775'
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+      loop:
+        - "/var/www/html/{{ domain }}"
+        - "/var/www/html/{{ domain }}/hls"
+        - "/var/www/html/{{ domain }}/dash"
+
+    - name: Déployer la page index.html pour le lecteur HLS/DASH
+      copy:
+        src: index.html
+        dest: "/var/www/html/{{ domain }}/index.html"
+        owner: www-data
+        group: www-data
+        mode: '0644'
+
+  handlers:
+    - name: restart squid
+      service:
+        name: squid
+        state: restarted
+
+    - name: reload nginx
+      service:
+        name: nginx
+        state: reloaded
+
+    - name: restart nginx
+      service:
+        name: nginx
+        state: restarted

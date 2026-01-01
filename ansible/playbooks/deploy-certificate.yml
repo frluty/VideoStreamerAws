@@ -1,0 +1,63 @@
+---
+- name: Activate SSL certificate
+  gather_facts: yes                         
+  hosts: web_frontend
+  become: true
+
+  vars_files:
+    - vars/generic.yml
+
+  tasks:  
+  - name: install certbot
+    community.general.snap:
+      name:
+        - certbot
+      classic: true
+  
+  - name: set certbot privilege
+    ansible.builtin.command: snap set certbot trust-plugin-with-root=ok
+
+  - name: install certbot addons
+    community.general.snap:
+      name:
+        - certbot-dns-route53
+      classic: true
+
+  - name: issue certificate
+    ansible.builtin.command: certbot --non-interactive --redirect --agree-tos --nginx -d {{domain}} -m devops@intuitivesoft.cloud  
+    notify: restart nginx
+
+  - name: Déployer la conf nginx principale depuis template
+    template:
+      src: nginx.conf.j2
+      dest: /etc/nginx/nginx.conf
+      owner: root
+      group: root
+      mode: '0644'
+    notify: reload nginx
+
+  - name: Supprimer le site par défaut Nginx
+    file:
+      path: /etc/nginx/sites-enabled/default
+      state: absent
+    notify: restart nginx
+
+  - name: Déployer la conf streamer depuis template
+    template:
+      src: streamer.conf.j2
+      dest: "/etc/nginx/sites-enabled/{{ domain }}.conf"
+      owner: root
+      group: root
+      mode: '0644'
+    notify: reload nginx
+    
+  handlers:
+    - name: restart nginx
+      service:
+        name: nginx
+        state: restarted
+        
+    - name: reload nginx
+      service:
+        name: nginx
+        state: reloaded

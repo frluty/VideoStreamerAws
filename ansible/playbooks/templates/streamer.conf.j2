@@ -1,0 +1,59 @@
+server {
+    listen 80;
+    server_name {{ domain }};
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name {{ domain }};
+
+    ssl_certificate     /etc/letsencrypt/live/{{ domain }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ domain }}/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+
+    root /var/www/html/{{ domain }};
+    index index.html;
+
+    # Page d’accueil et fallback SPA/lecteur
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # HLS avec CORS et types MIME
+    location /hls {
+        root /var/www/html/{{ domain }};
+        types {
+            application/vnd.apple.mpegurl m3u8;
+            video/mp2t               ts;
+        }
+        add_header Access-Control-Allow-Origin * always;
+        add_header Cache-Control no-cache;
+    }
+
+    # Listing facultatif
+    autoindex on;
+    autoindex_localtime on;
+
+    # DASH avec CORS, Expose-Headers et prévol OPTIONS
+    location /dash {
+        root /var/www/html/{{ domain }};
+        types {
+            application/dash+xml mpd;
+            video/mp4           mp4;
+        }
+        add_header Cache-Control no-cache;
+        add_header Access-Control-Allow-Origin * always;
+        add_header Access-Control-Expose-Headers Content-Length always;
+
+        if ($request_method = OPTIONS) {
+            add_header Access-Control-Allow-Origin *;
+            add_header Access-Control-Allow-Methods 'GET, OPTIONS';
+            add_header Access-Control-Allow-Headers 'Range,Accept';
+            add_header Access-Control-Max-Age 1728000;
+            add_header Content-Length 0;
+            return 204;
+        }
+    }
+}

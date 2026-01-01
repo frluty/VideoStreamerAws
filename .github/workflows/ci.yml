@@ -1,0 +1,340 @@
+name: AWS Video Streaming App Automation CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      destroy:
+        description: 'Destroy infrastructure?'
+        required: true
+        default: 'false'
+        type: boolean
+
+env:
+  AWS_REGION: us-east-1
+  KEY_NAME: LMJ
+
+jobs:
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install wget apt-transport-https gnupg lsb-release -y
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+          echo deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main | sudo tee -a /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install trivy -y
+
+      - name: Run Trivy FS scan
+        run: trivy fs .
+  semgrep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+    container:
+      image: semgrep/semgrep
+    steps:
+    - uses: actions/checkout@v4
+    - run: semgrep ci
+  sonarcloud-check:
+    name: SonarCloud Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: SonarCloud Scan
+        uses: SonarSource/sonarcloud-github-action@master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          projectBaseDir: .
+          args: >
+            -Dsonar.projectKey=MSS-LMJ_video-streaming
+            -Dsonar.organization=mss-lmj
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: latest
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+        working-directory: terraform
+
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: terraform
+  terraform-fmt:
+    name: Terraform Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: latest
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+        working-directory: terraform
+   # ==================== BUILD STAGE ====================
+  terraform-build:
+    name: Terraform Build
+    runs-on: ubuntu-latest
+    needs: [trivy,sonarcloud-check,semgrep,terraform-validate,terraform-fmt]
+    outputs:
+      bastion_ip: ${{ steps.bastion_ip.outputs.value }}
+      web_ip: ${{ steps.web_ip.outputs.value }}
+      streamer_ip: ${{ steps.streamer_ip.outputs.value }}
+      domain: ${{ steps.domain.outputs.value }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: latest
+
+      - name: Terraform Init
+        run: terraform init -upgrade
+        working-directory: terraform
+
+      - name: Terraform destroy
+        run: terraform destroy -auto-approve
+        working-directory: terraform
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan -lock-timeout=2m
+        working-directory: terraform
+        continue-on-error: false
+
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: terraform/tfplan
+  terraform:
+    name: Terraform Deploy
+    runs-on: ubuntu-latest
+    needs: terraform-build
+    outputs:
+      web_ip: ${{ steps.web_ip.outputs.value }}
+      streamer_ip: ${{ steps.streamer_ip.outputs.value }}
+      domain: ${{ steps.domain.outputs.value }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: latest
+
+      - name: Terraform Init
+        run: terraform init -upgrade
+        working-directory: terraform
+        
+      - name: Terraform Apply
+        run: terraform apply -auto-approve
+        working-directory: terraform
+
+      - name: Get web_frontend_public_ip
+        id: web_ip
+        run: echo "value=$(terraform output -raw web_frontend_public_ip)" >> "$GITHUB_OUTPUT"
+        working-directory: terraform
+
+      - name: Get video_streamer_private_ip
+        id: streamer_ip
+        run: echo "value=$(terraform output -raw video_streamer_private_ip)" >> "$GITHUB_OUTPUT"
+        working-directory: terraform
+
+      - name: Get domain
+        id: domain
+        run: echo "value=$(terraform output -raw domain)" >> "$GITHUB_OUTPUT"
+        working-directory: terraform
+
+      - name: Upload EC2 SSH Private Keys
+        uses: actions/upload-artifact@v4
+        with:
+          name: ec2-ssh-keys
+          path: terraform/keys/*.pem
+
+      - name: Upload Ansible Inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: ansible-inventory
+          path: ansible/inventory.ini
+
+  ansible-deploy:
+    name: Ansible Deploy
+    runs-on: ubuntu-latest
+    needs: terraform
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Ansible & SSH Agent
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ansible openssh-client sshpass
+
+      - name: Download EC2 SSH Keys
+        uses: actions/download-artifact@v4
+        with:
+          name: ec2-ssh-keys
+          path: terraform/keys
+
+      - name: Download Ansible Inventory
+        uses: actions/download-artifact@v4
+        with:
+          name: ansible-inventory
+          path: ansible
+
+      - name: Debug downloaded files
+        run: |
+          echo "📁 Keys:"
+          ls -l terraform/keys/*.pem
+          echo "📁 Inventory:"
+          ls -l ansible/inventory.ini
+          echo "📄 Inventory content:"
+          cat ansible/inventory.ini
+
+      - name: Ensure inventory.ini doesn't contain unrendered variables
+        run: |
+          if grep -q '\${' ansible/inventory.ini; then
+            echo "❌ inventory.ini contains unrendered variables:"
+            grep '\${' ansible/inventory.ini
+            exit 1
+          else
+            echo "✅ inventory.ini looks valid"
+          fi
+
+      - name: Set permissions on private keys
+        run: chmod 600 terraform/keys/*.pem
+
+      - name: Add keys to SSH agent
+        run: |
+          eval "$(ssh-agent -s)"
+          for key in terraform/*.pem; do
+            ssh-add "$key" || true
+          done
+
+      - name: Test SSH connectivity Web Frontend
+        run: |
+          ssh -i terraform/keys/*external*.pem -o ConnectTimeout=10 -o StrictHostKeyChecking=no ubuntu@${{ needs.terraform.outputs.web_ip }} "echo '✅ Web frontend accessible'"
+
+      - name: SSH test manuel via bastion
+        run: |
+          ssh -i terraform/keys/internal_key.pem -o ProxyCommand='ssh -i terraform/keys/external_key.pem -W "${{ needs.terraform.outputs.streamer_ip }}:22" -q ubuntu@${{ needs.terraform.outputs.web_ip }}' -o StrictHostKeyChecking=no ubuntu@${{ needs.terraform.outputs.streamer_ip }} echo OK
+
+      - name: Test DNS resolution
+        id: dns
+        run: |
+          if nslookup "${{ needs.terraform.outputs.domain }}"; then
+            echo "dns_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dns_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy Web Frontend
+        run: ansible-playbook -i ansible/inventory.ini ansible/playbooks/web_frontend.yml
+
+      - name: Deploy SSL Certificate if DNS ok
+        if: steps.dns.outputs.dns_ok == 'true'
+        run: ansible-playbook -i ansible/inventory.ini ansible/playbooks/deploy-certificate.yml
+        
+      - name: Ping Video Streamer
+        run: ansible -i ansible/inventory.ini video_streamer -m ping -vvvv
+      
+      - name: Deploy Video Streamer
+        run: ansible-playbook -i ansible/inventory.ini ansible/playbooks/video_streamer.yml
+
+      - name: Display final URLs
+        run: |
+          if [[ "${{ steps.dns.outputs.dns_ok }}" == "true" ]]; then
+            echo "✅ HTTPS prêt: https://${{ needs.terraform.outputs.domain }}"
+          else
+            echo "⚠️ Certificat SSL non déployé (pas de domaine)"
+            echo "➡️ Utilise plutôt: http://${{ needs.terraform.outputs.web_ip }}"
+          fi
+          echo "✅ Déploiement  terminé !"
+
+  # ==================== POST-DEPLOYMENT SECURITY ====================
+  aws-security-audit:
+    name: AWS Security Audit
+    runs-on: ubuntu-latest
+    needs: [ansible-deploy]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install Prowler
+        run: |
+          pip install prowler
+          echo "Running AWS security audit with Prowler..."
+
+      - name: Run Prowler AWS Security Audit (Full scan on main, quick scan on PRs)
+        run: |
+          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+            echo "🔍 Running FULL security audit on main branch..."
+            prowler aws --output-modes json-asff html --output-directory ./prowler-output --log-level ERROR
+          else
+            echo "🔍 Running QUICK security audit on PR..."
+            prowler aws --checks iam_password_policy_minimum_length_14,iam_user_mfa_enabled_console_access,ec2_securitygroup_default_restrict_traffic,s3_bucket_public_access_block --output-modes json --output-directory ./prowler-output --log-level ERROR
+          fi
+          echo "✅ Security audit completed"
+        continue-on-error: true
+
+      - name: Upload Prowler Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: prowler-security-audit
+          path: ./prowler-output/
+        if: always()

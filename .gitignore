@@ -1,0 +1,46 @@
+# Terraform files
+*.tfstate
+*.tfstate.*
+.terraform/
+crash*.log
+override.tf
+override.tf.json
+*.tfplan
+.terraform.lock.hcl
+
+# Ansible
+*.retry
+*.log
+*.vault
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# General
+.env
+*.swp
+*.swo
+*~
+
+# VSCode
+.vscode/
+
+# Node
+node_modules/
+
+# Secrets
+*.pem
+*.key
+*.crt
+
+# CI/CD
+*.bak
+
+# personal docs
+docs/gui*.md
+docs/ob*.md
+ansible-project/
