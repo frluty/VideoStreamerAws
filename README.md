@@ -27,7 +27,7 @@
 
 ## Github Action Instructions
 
-  - before trigger any pipelines, verify if the secrets are still valide, if not, update repo secrets on https://github.com/jl-mhub/aws-video-streaming-automation/settings/secrets/actions
+  - before trigger any pipelines, verify if the secrets are still valide, if not, update repo secrets on https://github.com/frluty/VideoStreamerAws/settings/secrets/actions
     - AWS access key ID
     - AWS secret access key
     - AWS session token
